@@ -8,7 +8,7 @@ use quick_xml::{
 };
 use std::{
     borrow::{Borrow, Cow},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read, Seek},
 };
 
@@ -65,6 +65,7 @@ where
     cell_buf: Vec<u8>,
     value_bufs: ValueBufs,
     formulas: Vec<Option<(String, FormulaMap)>>,
+    hidden_rows: HashSet<u32>,
 }
 
 impl<'a, RS> XlsxCellReader<'a, RS>
@@ -126,6 +127,7 @@ where
             cell_buf: Vec::with_capacity(1024),
             value_bufs: ValueBufs::new(),
             formulas: Vec::with_capacity(1024),
+            hidden_rows: HashSet::new(),
         })
     }
 
@@ -133,16 +135,32 @@ where
         self.dimensions
     }
 
+    /// The 0-based indices of the rows flagged `hidden="1"` seen so far.
+    ///
+    /// Rows are discovered as cells are iterated, so this is only complete
+    /// once iteration has reached the end of the sheet.
+    pub fn hidden_rows(&self) -> &HashSet<u32> {
+        &self.hidden_rows
+    }
+
+    /// Updates `row_index` with a row read from a `<row>` element and records
+    /// it in `hidden_rows` when it is hidden.
+    fn record_row(&mut self, row: Option<u32>, hidden: bool) {
+        if let Some(row) = row {
+            self.row_index = row;
+        }
+        if hidden {
+            self.hidden_rows.insert(self.row_index);
+        }
+    }
+
     pub fn next_cell(&mut self) -> Result<Option<Cell<DataRef<'a>>>, XlsxError> {
         loop {
             self.buf.clear();
             match self.xml.read_event_into(&mut self.buf) {
                 Ok(Event::Start(row_element)) if row_element.local_name().as_ref() == b"row" => {
-                    let attribute = get_attribute(row_element.attributes(), QName(b"r"))?;
-                    if let Some(range) = attribute {
-                        let row = get_row(range)?;
-                        self.row_index = row;
-                    }
+                    let (row, hidden) = parse_row(&row_element)?;
+                    self.record_row(row, hidden);
                 }
                 Ok(Event::End(row_element)) if row_element.local_name().as_ref() == b"row" => {
                     self.row_index += 1;
@@ -216,11 +234,8 @@ where
             self.buf.clear();
             match self.xml.read_event_into(&mut self.buf) {
                 Ok(Event::Start(row_element)) if row_element.local_name().as_ref() == b"row" => {
-                    let attribute = get_attribute(row_element.attributes(), QName(b"r"))?;
-                    if let Some(range) = attribute {
-                        let row = get_row(range)?;
-                        self.row_index = row;
-                    }
+                    let (row, hidden) = parse_row(&row_element)?;
+                    self.record_row(row, hidden);
                 }
                 Ok(Event::End(row_element)) if row_element.local_name().as_ref() == b"row" => {
                     self.row_index += 1;
@@ -325,6 +340,27 @@ where
             }
         }
     }
+}
+
+/// Parses a `<row>` start element into its 0-based index (from the `r`
+/// attribute, if present) and whether it is hidden (`hidden="1"`).
+fn parse_row(row_element: &BytesStart) -> Result<(Option<u32>, bool), XlsxError> {
+    let mut row = None;
+    let mut hidden = false;
+    for a in row_element.attributes() {
+        match a.map_err(XlsxError::XmlAttr)? {
+            Attribute {
+                key: QName(b"r"),
+                value,
+            } => row = Some(get_row(&value)?),
+            Attribute {
+                key: QName(b"hidden"),
+                value,
+            } => hidden = &*value == b"1",
+            _ => (),
+        }
+    }
+    Ok((row, hidden))
 }
 
 /// Reads a cell value using pre-extracted `s` and `t` attributes

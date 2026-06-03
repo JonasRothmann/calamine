@@ -7,7 +7,7 @@
 mod cells_reader;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::io::{Read, Seek};
 use std::str::FromStr;
@@ -264,6 +264,8 @@ pub struct Xlsx<RS> {
     pictures: Option<Vec<(String, Vec<u8>)>>,
     /// Merged Regions: Name, Sheet, Merged Dimensions
     merged_regions: Option<Vec<(String, String, Dimensions)>>,
+    /// Hidden rows per worksheet (0-based indices), cached by sheet name
+    hidden_rows: HashMap<String, HashSet<u32>>,
     /// Reader options
     options: XlsxOptions,
     /// Cached ZIP path lookups (lowercased normalized → original)
@@ -1600,6 +1602,52 @@ impl<RS: Read + Seek> Xlsx<RS> {
         let formats = &self.formats;
         XlsxCellReader::new(xml, strings, formats, is_1904)
     }
+
+    /// Get the hidden rows in a worksheet by sheet name.
+    ///
+    /// Returns the set of 0-based row indices flagged `hidden="1"` in the
+    /// worksheet, matching the row coordinates used by [`Range`]. Rows
+    /// hidden as part of a hidden column group are not included.
+    ///
+    /// The hidden rows are collected during the same pass used to read the
+    /// worksheet cells and cached, so repeated calls do not re-parse the
+    /// sheet.
+    ///
+    /// # Errors
+    ///
+    /// - [`XlsxError::WorksheetNotFound`] if the sheet name is not found.
+    /// - [`XlsxError::Xml`] if the worksheet cannot be parsed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use calamine::{open_workbook, Error, Xlsx};
+    ///
+    /// fn main() -> Result<(), Error> {
+    ///     let mut workbook: Xlsx<_> = open_workbook("tests/errors.xlsx")?;
+    ///
+    ///     let hidden = workbook.worksheet_hidden_rows("Feuil1")?;
+    ///
+    ///     // Row 20 in the spreadsheet (0-based index 19) is hidden.
+    ///     assert!(hidden.contains(&19));
+    ///
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn worksheet_hidden_rows(&mut self, name: &str) -> Result<&HashSet<u32>, XlsxError> {
+        if !self.hidden_rows.contains_key(name) {
+            let hidden = {
+                let mut cell_reader = self.worksheet_cells_reader(name)?;
+                while cell_reader.next_cell()?.is_some() {}
+                cell_reader.hidden_rows().clone()
+            };
+            self.hidden_rows.insert(name.to_string(), hidden);
+        }
+        Ok(self
+            .hidden_rows
+            .get(name)
+            .expect("hidden rows were just inserted"))
+    }
 }
 
 impl<RS: Read + Seek> Reader<RS> for Xlsx<RS> {
@@ -1621,6 +1669,7 @@ impl<RS: Read + Seek> Reader<RS> for Xlsx<RS> {
             #[cfg(feature = "picture")]
             pictures: None,
             merged_regions: None,
+            hidden_rows: HashMap::new(),
             options: XlsxOptions::default(),
             zip_path_cache,
         };
@@ -3475,6 +3524,7 @@ mod tests {
             #[cfg(feature = "picture")]
             pictures: None,
             merged_regions: None,
+            hidden_rows: HashMap::new(),
             options: XlsxOptions::default(),
             zip_path_cache,
         };

@@ -1336,6 +1336,27 @@ fn merged_regions_xlsx() {
 }
 
 #[test]
+fn worksheet_hidden_rows_xlsx() {
+    let mut excel: Xlsx<_> = wb("errors.xlsx");
+
+    // Rows 1-7 in the spreadsheet hold values; row 20 (0-based index 19) is
+    // the only one flagged `hidden="1"`.
+    let hidden = excel.worksheet_hidden_rows("Feuil1").unwrap().clone();
+    assert!(hidden.contains(&19));
+    for row in 0..7 {
+        assert!(!hidden.contains(&row));
+    }
+
+    // The cached result is stable across repeated calls.
+    assert_eq!(excel.worksheet_hidden_rows("Feuil1").unwrap(), &hidden);
+
+    assert!(matches!(
+        excel.worksheet_hidden_rows("Missing"),
+        Err(calamine::XlsxError::WorksheetNotFound(_))
+    ));
+}
+
+#[test]
 fn issue_252() {
     let path = "issue252.xlsx";
 
